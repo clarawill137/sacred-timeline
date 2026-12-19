@@ -15,7 +15,7 @@
 // Лора в коде нет — он весь в Реестре и Хронике.
 
 const MODULE = 'sacred_timeline';
-const VERSION = '0.9.9';
+const VERSION = '0.9.10';
 const TAG = '[Священный таймлайн]';
 const DEFAULTS = { filterLore: true, persona: true, who: true, chronicle: true, strazh: true, chronist: true, reviser: '' };
 const WHO_KEY = 'sacred_timeline_who';
@@ -171,11 +171,12 @@ function monthOf(word) {
     return null;
 }
 
-/** «Среда, 15 марта 1961», «15.03.1961», «1961-03-15», «March 15, 1961», «октябрь 1962» → «1961-03-15» / «1962-10». */
+/** «Среда, 15 марта 1961», «15.03.1961», «1961-03-15», «1961/03/15» (так пишет Horae), «March 15, 1961», «октябрь 1962»
+ * → «1961-03-15» / «1962-10». */
 export function parseStoryDate(text) {
     const s = String(text ?? '');
-    let m = s.match(/(\d{4})-(\d{2})(?:-(\d{2}))?/);
-    if (m) return m[3] ? `${m[1]}-${m[2]}-${m[3]}` : `${m[1]}-${m[2]}`;
+    let m = s.match(/(\d{4})([-\/])(\d{2})(?:\2(\d{2}))?/);
+    if (m) return m[4] ? `${m[1]}-${m[3]}-${m[4]}` : `${m[1]}-${m[3]}`;
     m = s.match(/\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b/);
     if (m) return `${m[3]}-${pad(m[2])}-${pad(m[1])}`;
     m = s.match(/(\d{1,2})\s+([а-яёa-z]+)\.?,?\s+(\d{4})/i);
