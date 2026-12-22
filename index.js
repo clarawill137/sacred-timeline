@@ -15,7 +15,7 @@
 // Лора в коде нет — он весь в Реестре и Хронике.
 
 const MODULE = 'sacred_timeline';
-const VERSION = '0.9.10';
+const VERSION = '0.9.11';
 const TAG = '[Священный таймлайн]';
 const DEFAULTS = { filterLore: true, persona: true, who: true, chronicle: true, strazh: true, chronist: true, reviser: '' };
 const WHO_KEY = 'sacred_timeline_who';
@@ -1302,7 +1302,26 @@ function canonRows(book, at) {
     };
 }
 
-const postsText = (posts) => (posts || []).map(p => `[${p.i}] ${p.name || ''}: ${String(p.mes || '').slice(0, 2500)}`).join('\n\n');
+/** Текст поста без служебного: шапки, плашек, комментариев, разметки. */
+export const plainPost = (t) => String(t || '').replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(details|style|script|think|thinking|horae\w*|compass|matrix|preg)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<br\s*\/?>|<\/(?:p|div|li|h\d)>/gi, '\n').replace(/<[^>]+>/g, ' ').replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+
+/**
+ * Посты сцены для Ревизора — в общий объём max: короткие целиком, длинные — начало и длинный конец.
+ * 0.9.11: раньше брались первые 2500 знаков СЫРОГО поста, а он начинается с разметки шапки — Ревизор почти не видел текста
+ * и мог счесть выдумкой Хрониста то, что в посте есть.
+ */
+export function postsText(posts, max = 45000) {
+    const list = (posts || []).map(p => ({ i: p.i, name: p.name || '', t: plainPost(p.mes) }));
+    let left = max, n = list.length;
+    const room = new Map();
+    for (const p of [...list].sort((a, b) => a.t.length - b.t.length)) { const r = Math.min(p.t.length, Math.floor(left / n)); room.set(p, r); left -= r; n--; }
+    return list.map(p => {
+        const r = room.get(p), h = Math.floor(r * 0.35);
+        return `[${p.i}] ${p.name}: ${p.t.length <= r ? p.t : `${p.t.slice(0, h).trimEnd()}\n[…]\n${p.t.slice(-(r - h)).trimStart()}`}`;
+    }).join('\n\n');
+}
 
 /**
  * Ревизору (сильная модель, свой профиль): подзапись сверить с постами-источником (ошибка Хрониста — правит сам) и с
@@ -1410,21 +1429,49 @@ export function prunePrompt(entry, book, era, posts) {
     const { fixed, near } = canonRows(book, at);
     const system = 'Ты — Ревизор Священного таймлайна. Ветка ролевой истории разошлась с каноном — подрежь её: перепиши посты сцены '
         + 'так, чтобы канон не ломался. Меняй минимально — только то, что расходится; язык, стиль, голоса и длину сохраняй. Ответь '
-        + 'только JSON: {"posts":[{"i":номер поста,"mes":"новый текст целиком"}],"title":"событие после правки, 4–9 слов",'
-        + '"content":"подзапись Хроники для исправленной сцены","note":"что поменял, одной фразой"}. Посты, которые менять не надо, — не пиши.';
+        + 'только JSON: {"posts":[{"i":номер поста,"edits":[{"from":"кусок поста слово в слово, как он есть, 5–60 слов","to":"он же, исправленный"}]}],'
+        + '"title":"событие после правки, 4–9 слов","content":"подзапись Хроники для исправленной сцены","note":"что поменял, одной фразой"}. '
+        + 'Пост целиком не переписывай — только куски, где расходится. Посты, которые менять не надо, — не пиши.';
     const user = [`Эпоха: ${era?.label || era?.id || '?'}. Дата: ${fmtDate(at)}.`,
         `Нексус: ${entry.gc.nexus?.[0]?.note || entry.gc.review?.why || '—'}`,
         ...(entry.gc.review?.conflicts || []).map(c => `- расходится с «${c.with}»: ${c.what}`),
-        `\nПосты сцены:\n${postsText(posts)}`, '', 'Канон — фиксированные точки:', ...fixed, '', 'Канон — рядом по времени:', ...near].join('\n');
+        `\nПосты сцены:\n${postsText(posts, 140000)}`, '', 'Канон — фиксированные точки:', ...fixed, '', 'Канон — рядом по времени:', ...near].join('\n');
     return [{ role: 'system', content: system }, { role: 'user', content: user }];
 }
 
-/** Ответ на «подрезать» → { posts: [{ i, mes }], title, content, note } — только посты из сцены. */
+/** Кусок поста по цитате: пробелы, кавычки и тире могут не совпасть, разметка внутри (<i>…</i>, *) — тоже. */
+function findQuote(mes, q) {
+    const s = String(q || '').trim();
+    if (s.length < 3) return null;
+    if (mes.includes(s)) return s;
+    const w = s.split(/\s+/).map(x => x.replace(/[«»"“”„'’*_]/g, '')).filter(Boolean).map(x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[—–-]/g, '[—–-]'));
+    const gap = '(?:\\s|<[^>]{1,120}>|&nbsp;|[«»"“”„\'’*_])*';
+    try { return w.length ? mes.match(new RegExp(w.join(gap)))?.[0] || null : null; } catch { return null; }
+}
+
+/**
+ * Ответ на «подрезать» → { posts: [{ i, was, mes, edits }], title, content, note } — только посты из сцены.
+ * 0.9.11: правки — кусками по цитате. Раньше Ревизор видел начало поста, а отдавал «новый текст целиком» — и длинный пост
+ * после «Применить» терял всё остальное. Целиком — только совсем короткий.
+ */
 export function parsePrune(text, posts) {
     const j = jsonOf(text);
-    const ids = new Set((posts || []).map(p => Number(p.i)));
-    const out = (Array.isArray(j?.posts) ? j.posts : []).filter(p => ids.has(Number(p?.i)) && String(p?.mes || '').trim())
-        .map(p => ({ i: Number(p.i), mes: String(p.mes) }));
+    const by = new Map((posts || []).map(p => [Number(p.i), String(p.mes || '')]));
+    const out = [];
+    for (const p of Array.isArray(j?.posts) ? j.posts : []) {
+        const i = Number(p?.i), was = by.get(i);
+        if (was === undefined) continue;
+        let mes = was;
+        const edits = [];
+        for (const x of (Array.isArray(p.edits) ? p.edits : []).slice(0, 12)) {
+            const from = findQuote(mes, x?.from), to = String(x?.to ?? '').trim();
+            if (!from || from === to) continue;
+            mes = mes.replace(from, () => to);
+            edits.push({ from, to });
+        }
+        if (!edits.length && String(p?.mes || '').trim() && was.length <= 3000) { mes = String(p.mes); edits.push({ from: was, to: mes }); }
+        if (edits.length) out.push({ i, was, mes, edits });
+    }
     if (!out.length) throw new Error('Ревизор не предложил правок постов');
     return { posts: out, title: cleanTitle(j.title), content: String(j.content || '').trim(), note: String(j.note || '').slice(0, 300) };
 }
@@ -1433,7 +1480,7 @@ export function parsePrune(text, posts) {
 export function applyPruned(entry, plan) {
     setText(entry, { title: plan.title, content: plan.content || entry.content });
     entry.gc.status = 'canon';
-    entry.gc.pruned = { at: today(), note: plan.note, posts: plan.posts.map(p => p.i) };
+    entry.gc.pruned = { at: today(), note: plan.note, posts: plan.posts.map(p => p.i), edits: plan.posts.flatMap(p => (p.edits || []).map(x => [p.i, x.from, x.to])).slice(0, 40) };   // что было — чтобы вернуть руками
     delete entry.gc.nexus;
     return true;
 }
@@ -2416,8 +2463,18 @@ async function withChronicle(fn) {
     const c = ctx();
     if (!w?.chronicle) throw new Error('у мира нет Хроники');
     const chron = await c.loadWorldInfo?.(w.chronicle);
+    const was = new Map(Object.entries(chron?.entries || {}).map(([k, e]) => [k, JSON.stringify(e)]));
     const res = await fn(chron, { data, era, w });
-    if (res !== false) await c.saveWorldInfo?.(w.chronicle, chron, true);
+    if (res !== false) {
+        // 0.9.11: пока модель думала, книгу могли поменять (её решение по соседней подзаписи, ещё одна в очереди) —
+        // кладём в свежую только свои записи, а не всю старую копию поверх
+        const now = await c.loadWorldInfo?.(w.chronicle);
+        if (now?.entries && now !== chron) {
+            for (const [k, e] of Object.entries(chron.entries || {})) if (was.get(k) !== JSON.stringify(e)) now.entries[k] = e;
+            for (const k of was.keys()) if (!(k in (chron.entries || {}))) delete now.entries[k];
+        }
+        await c.saveWorldInfo?.(w.chronicle, now?.entries ? now : chron, true);
+    }
     return res;
 }
 
@@ -2478,7 +2535,7 @@ function showPrune(uid, plan) {
     const box = $(`.st-draft[data-uid="${uid}"] .st-draft-x`);
     box.html(`<div class="st-prune"><div class="st-draft-n">✂ ${esc(plan.note || 'правки постов')}</div>
       ${plan.posts.map(p => `<details class="st-prune-p"><summary>Пост ${p.i}: было → стало</summary>
-        <div class="st-prune-old">${esc(String(c.chat?.[p.i]?.mes || ''))}</div><div class="st-prune-new">${esc(p.mes)}</div></details>`).join('')}
+        ${p.edits.map(x => `<div class="st-prune-old">${esc(plainPost(x.from))}</div><div class="st-prune-new">${esc(plainPost(x.to))}</div>`).join('')}</details>`).join('')}
       <div class="st-draft-b"><button class="menu_button st-draft-act" data-act="prune-apply">Применить</button>
         <button class="menu_button st-draft-act" data-act="prune-cancel">Отмена</button></div></div>`);
     pendingPrune.set(Number(uid), plan);
@@ -2522,6 +2579,7 @@ async function actDraft(uid, act, words = '') {
             if (!posts.length) throw new Error('Открой чат, из которого эта сцена, — подрезать можно только там');
             window.toastr?.info('Переписываю посты под канон…', 'Ревизор');
             plan = parsePrune(await askReviser(prunePrompt(e, chron, era, posts), 6000), posts);
+            plan.chat = c.getCurrentChatId?.();
             return false;
         });
         if (plan) showPrune(uid, plan);
@@ -2530,6 +2588,10 @@ async function actDraft(uid, act, words = '') {
     if (act === 'prune-apply') {
         const plan = pendingPrune.get(Number(uid));
         if (!plan) return;
+        if (plan.chat !== c.getCurrentChatId?.() || plan.posts.some(p => String(c.chat?.[p.i]?.mes || '') !== p.was)) {
+            pendingPrune.delete(Number(uid));
+            throw new Error('Посты за это время поменялись (или открыт другой чат) — нажми «подрезать» ещё раз');
+        }
         for (const p of plan.posts) {
             const m = c.chat?.[p.i];
             if (!m) continue;
