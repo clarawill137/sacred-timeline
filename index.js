@@ -15,7 +15,7 @@
 // Лора в коде нет — он весь в Реестре и Хронике.
 
 const MODULE = 'sacred_timeline';
-const VERSION = '0.9.11';
+const VERSION = '0.9.12';
 const TAG = '[Священный таймлайн]';
 const DEFAULTS = { filterLore: true, persona: true, who: true, chronicle: true, strazh: true, chronist: true, reviser: '' };
 const WHO_KEY = 'sacred_timeline_who';
@@ -1197,11 +1197,26 @@ export function canonBrief({ data, era, date, book, cast = [] }) {
 }
 
 /** Ключ флажка Стража у поста: номер, свайп, хэш текста — свайпнули или поправили, флажок старого текста не висит. */
-export function strazhKey(m, i) {
-    let h = 0;
-    const s = String(m?.mes || '');
-    for (let k = 0; k < s.length; k++) h = (h * 31 + s.charCodeAt(k)) | 0;
-    return `${i}:${m?.swipe_id ?? 0}:${(h >>> 0).toString(36)}`;
+export function strazhKey(m, i) { return `${i}:${m?.swipe_id ?? 0}:${mesSum(m).h}`; }
+// 0.9.12: картинка — не история. SLAY, когда дорисует, меняет её тег (путь, loading/decoding, ролик) — раньше флажок от этого терялся.
+const MEDIA_RE = /<(?:img|video)\b(?:[^>"']|"[^"]*"|'[^']*')*>(?:\s*<\/video>)?/gi;
+const bareText = (s) => String(s || '').replace(MEDIA_RE, x => (x.length > 12000 ? x : '<media>'));
+const sum31 = (s) => { let h = 0; for (let k = 0; k < s.length; k++) h = (h * 31 + s.charCodeAt(k)) | 0; return (h >>> 0).toString(36); };
+const mesMemo = new WeakMap();   // пост на 30 тысяч знаков, а спрашивают весь чат — считаем раз на текст
+function mesSum(m) {
+    const mes = String(m?.mes || '');
+    if (!m || typeof m !== 'object') return { mes, h: sum31(bareText(mes)), raw: '' };
+    let c = mesMemo.get(m);
+    if (!c || c.mes !== mes) { const b = bareText(mes); c = { mes, h: sum31(b), raw: b === mes ? '' : sum31(mes) }; mesMemo.set(m, c); }
+    return c;
+}
+/** Под каким ключом лежит запись Стража об этом посте: нынешним или прежним (до 0.9.12 — вместе с картинками); '' — нет. */
+function strazhAt(store, m, i) {
+    if (!m) return '';
+    const key = strazhKey(m, i);
+    if (store[key]) return key;
+    const { raw } = mesSum(m), old = raw ? `${i}:${m.swipe_id ?? 0}:${raw}` : '';
+    return old && store[old] ? old : '';
 }
 
 /** Ответ Летописца по графе canon → запись флажка (или null, если ответа нет). */
@@ -2546,7 +2561,7 @@ function strazhCount() {
     const store = ctx().chatMetadata?.[MODULE]?.strazh || {};
     const chat = ctx().chat || [];
     let n = 0;
-    chat.forEach((m, i) => { const r = store[strazhKey(m, i)]; if (r && r.flag !== 'ok' && !r.dismissed) n++; });
+    chat.forEach((m, i) => { const r = store[strazhAt(store, m, i)]; if (r && r.flag !== 'ok' && !r.dismissed) n++; });
     return n;
 }
 
@@ -2649,7 +2664,7 @@ function paintStrazhNow() {
     for (const el of document.querySelectorAll('#chat .mes[mesid]')) {
         const i = Number(el.getAttribute('mesid'));
         const m = c.chat?.[i];
-        const key = m ? strazhKey(m, i) : '';
+        const key = strazhAt(store, m, i);
         const rec = key ? store[key] : null;
         const old = el.querySelector('.st-strazh');
         if (!rec || rec.flag === 'ok' || rec.dismissed) { old?.remove(); continue; }
@@ -2685,6 +2700,16 @@ const lifeModule = {
         return { key: '"canon": {"flag": "ok"}', rule: STRAZH_RULE, input: lastCanon.input, tokens: 120 };
     },
     afterPost(i, j, m) { onStrazh(i, j, m); },
+    /** Life 1.11: текст поста поправили (дописали хвост, починили плашку), а пост тот же — флажок остаётся за ним. */
+    rekey(i, oldMes) {
+        const m = ctx().chat?.[i], store = strazhStore(ctx().chatMetadata), key = m ? strazhKey(m, i) : '';
+        const was = key ? [bareText(oldMes), String(oldMes ?? '')].map(t => `${i}:${m.swipe_id ?? 0}:${sum31(t)}`).find(k => k !== key && store[k]) : '';
+        if (!was) return false;
+        if (!store[key]) store[key] = store[was];
+        delete store[was];
+        paintStrazh();
+        return true;
+    },
     sceneHtml() { return canonHtml(); },
 };
 
